@@ -21,6 +21,7 @@ from torch.utils.data import Dataset, DataLoader
 from PIL import Image
 import torchvision
 from torchvision import transforms as T
+from torchvision.io import decode_jpeg, ImageReadMode
 
 # ---------------------------------------------------------------- settings
 STUDENT_ID = "FA23-BCS-068"
@@ -132,11 +133,59 @@ class Food(Dataset):
 def items_from_ids(ids):
     return [(i, C2I[i.split("/")[0]]) for i in ids]
 
+class RawFood(Dataset):
+    """Training set: workers only read the JPEG bytes; decoding + augmentation run on the GPU."""
+    def __init__(self, items):
+        self.items = items
+    def __len__(self):
+        return len(self.items)
+    def __getitem__(self, i):
+        img_id, y = self.items[i]
+        with open(IMG_DIR / f"{img_id}.jpg", "rb") as f:
+            return torch.frombuffer(bytearray(f.read()), dtype=torch.uint8), y
+
+def raw_collate(b):
+    return [d for d, _ in b], torch.tensor([y for _, y in b])
+
 def loader(items, train):
-    ds = Food(items, train_tf if train else test_tf, TRAIN_SIZE if train else 256)
-    return DataLoader(ds, batch_size=BATCH if train else 256, shuffle=train,
-                      num_workers=WORKERS, pin_memory=True, drop_last=train,
+    if train:
+        return DataLoader(RawFood(items), batch_size=BATCH, shuffle=True, collate_fn=raw_collate,
+                          num_workers=WORKERS, drop_last=True, persistent_workers=False, prefetch_factor=8)
+    ds = Food(items, test_tf, 256)   # test: same CPU preprocessing as app/main.py
+    return DataLoader(ds, batch_size=256, shuffle=False, num_workers=WORKERS, pin_memory=True,
                       persistent_workers=False, prefetch_factor=4)
+
+def decode_one(d):
+    try:
+        return decode_jpeg(d, mode=ImageReadMode.RGB, device=DEV)
+    except Exception:   # rare odd JPEG -> decode on CPU with PIL
+        import io
+        im = Image.open(io.BytesIO(d.numpy().tobytes())).convert("RGB")
+        return T.functional.pil_to_tensor(im).to(DEV)
+
+def gpu_train_batch(datas):
+    """nvJPEG decode + RandomResizedCrop + flip + colour jitter + normalise, all on the GPU."""
+    try:
+        imgs = decode_jpeg(datas, mode=ImageReadMode.RGB, device=DEV)
+    except Exception:
+        imgs = [decode_one(d) for d in datas]
+    S = TRAIN_SIZE
+    out = torch.empty((len(imgs), 3, S, S), dtype=torch.float32, device=DEV)
+    for k, im in enumerate(imgs):
+        i, j, h, w = T.RandomResizedCrop.get_params(im, scale=(0.25, 1.0), ratio=(3 / 4, 4 / 3))
+        c = torch.nn.functional.interpolate(im[None, :, i:i + h, j:j + w].float(), size=(S, S),
+                                            mode="bilinear", antialias=True, align_corners=False)[0]
+        out[k] = c.flip(-1) if random.random() < 0.5 else c
+    n = out.shape[0]
+    f = lambda: torch.empty(n, 1, 1, 1, device=DEV).uniform_(0.8, 1.2)
+    out = out * f()                                                   # brightness
+    gray = (0.299 * out[:, 0:1] + 0.587 * out[:, 1:2] + 0.114 * out[:, 2:3])
+    m = gray.mean(dim=(2, 3), keepdim=True)
+    out = (out - m) * f() + m                                         # contrast
+    gray = (0.299 * out[:, 0:1] + 0.587 * out[:, 1:2] + 0.114 * out[:, 2:3])
+    out = (out - gray) * f() + gray                                   # saturation
+    out = out.clamp_(0, 255)
+    return ((out - MEAN_T) / STD_T).contiguous(memory_format=torch.channels_last)
 
 
 # ---------------------------------------------------------------- model
@@ -212,8 +261,8 @@ def set_lr(step, total):
 def run_epoch(net, ep, total_steps, start_step):
     net.train()
     t, seen, loss_sum, correct = time.time(), 0, 0.0, 0
-    for i, (x, y) in enumerate(train_dl):
-        x = ((x.to(DEV, non_blocking=True).float() - MEAN_T) / STD_T).contiguous(memory_format=torch.channels_last)
+    for i, (datas, y) in enumerate(train_dl):
+        x = gpu_train_batch(datas)
         y = y.to(DEV, non_blocking=True)
         lr = set_lr(start_step + i, total_steps)
         with torch.autocast("cuda", dtype=torch.float16):
