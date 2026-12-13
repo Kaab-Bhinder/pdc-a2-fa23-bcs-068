@@ -28,6 +28,7 @@ SEED = 614173557            # from config/FA23-BCS-068.json
 TRAIN_FRAC, TEST_FRAC = 0.7, 0.2
 FIRST_EPOCHS_MIN, FIRST_EPOCHS_MAX = 15, 20
 TARGET_FIRST_MINUTES = 45   # pick #epochs (15..20) so the first run lasts ~45-60 min
+TRAIN_SIZE = 192            # training crop; JPEGs decoded at reduced scale (CPU is the bottleneck)
 RETRAIN_EPOCHS = 5
 RETRAIN_SAMPLE = 30000
 BATCH = 128                 # global batch (64 per GPU on 2 GPUs)
@@ -112,8 +113,11 @@ def load_rgb(path, size):
     return im.convert("RGB")
 
 MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
-train_tf = T.Compose([T.RandomResizedCrop(224, scale=(0.25, 1.0)), T.RandomHorizontalFlip(),
-                      T.ColorJitter(0.2, 0.2, 0.2), T.ToTensor(), T.Normalize(MEAN, STD)])
+# Training: decode at 1/2 scale (draft 192 -> ~256x192 instead of 512x384) and keep uint8;
+# normalisation happens on the GPU. This cuts CPU work per image ~3x so 2 GPUs stay busy.
+# Test-time preprocessing is unchanged and identical to app/main.py (Resize 256, CenterCrop 224).
+train_tf = T.Compose([T.RandomResizedCrop(TRAIN_SIZE, scale=(0.25, 1.0)), T.RandomHorizontalFlip(),
+                      T.ColorJitter(0.2, 0.2, 0.2), T.PILToTensor()])
 test_tf = T.Compose([T.Resize(256), T.CenterCrop(224), T.ToTensor(), T.Normalize(MEAN, STD)])
 
 class Food(Dataset):
@@ -129,7 +133,7 @@ def items_from_ids(ids):
     return [(i, C2I[i.split("/")[0]]) for i in ids]
 
 def loader(items, train):
-    ds = Food(items, train_tf if train else test_tf, 320 if train else 256)
+    ds = Food(items, train_tf if train else test_tf, TRAIN_SIZE if train else 256)
     return DataLoader(ds, batch_size=BATCH if train else 256, shuffle=train,
                       num_workers=WORKERS, pin_memory=True, drop_last=train,
                       persistent_workers=False, prefetch_factor=4)
@@ -175,6 +179,8 @@ else:
     train_items = batch_items + items_from_ids(replay)
 
 model = model.to(DEV).to(memory_format=torch.channels_last)
+MEAN_T = torch.tensor(MEAN, device=DEV).view(1, 3, 1, 1) * 255
+STD_T = torch.tensor(STD, device=DEV).view(1, 3, 1, 1) * 255
 train_dl = loader(train_items, True)
 test_dl = loader(items_from_ids(test_ids), False)
 steps_per_epoch = len(train_dl)
@@ -207,7 +213,7 @@ def run_epoch(net, ep, total_steps, start_step):
     net.train()
     t, seen, loss_sum, correct = time.time(), 0, 0.0, 0
     for i, (x, y) in enumerate(train_dl):
-        x = x.to(DEV, non_blocking=True).to(memory_format=torch.channels_last)
+        x = ((x.to(DEV, non_blocking=True).float() - MEAN_T) / STD_T).contiguous(memory_format=torch.channels_last)
         y = y.to(DEV, non_blocking=True)
         lr = set_lr(start_step + i, total_steps)
         with torch.autocast("cuda", dtype=torch.float16):
