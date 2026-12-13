@@ -32,7 +32,8 @@ TARGET_FIRST_MINUTES = 45   # pick #epochs (15..20) so the first run lasts ~45-6
 TRAIN_SIZE = 192            # training crop; JPEGs decoded at reduced scale (CPU is the bottleneck)
 RETRAIN_EPOCHS = 5
 RETRAIN_SAMPLE = 30000
-BATCH = 128                 # global batch (64 per GPU on 2 GPUs)
+BATCH = 128                 # batch for the 1-GPU timing epoch
+BATCH_MULTI = 256           # global batch on 2 GPUs (128 per GPU; DataParallel needs big per-GPU work)
 WORKERS = max(2, os.cpu_count() or 2)
 OUT = Path("/kaggle/working")
 INP = Path("/kaggle/input")
@@ -147,9 +148,9 @@ class RawFood(Dataset):
 def raw_collate(b):
     return [d for d, _ in b], torch.tensor([y for _, y in b])
 
-def loader(items, train):
+def loader(items, train, bs=None):
     if train:
-        return DataLoader(RawFood(items), batch_size=BATCH, shuffle=True, collate_fn=raw_collate,
+        return DataLoader(RawFood(items), batch_size=bs or BATCH_MULTI, shuffle=True, collate_fn=raw_collate,
                           num_workers=WORKERS, drop_last=True, persistent_workers=False, prefetch_factor=8)
     ds = Food(items, test_tf, 256)   # test: same CPU preprocessing as app/main.py
     return DataLoader(ds, batch_size=256, shuffle=False, num_workers=WORKERS, pin_memory=True,
@@ -230,13 +231,14 @@ else:
 model = model.to(DEV).to(memory_format=torch.channels_last)
 MEAN_T = torch.tensor(MEAN, device=DEV).view(1, 3, 1, 1) * 255
 STD_T = torch.tensor(STD, device=DEV).view(1, 3, 1, 1) * 255
-train_dl = loader(train_items, True)
+train_dl = loader(train_items, True, BATCH_MULTI if N_GPU > 1 else BATCH)
+train_dl1 = loader(train_items, True, BATCH) if first_run else None   # 1-GPU timing epoch
 test_dl = loader(items_from_ids(test_ids), False)
 steps_per_epoch = len(train_dl)
 print(f"train images: {len(train_items)}  steps/epoch: {steps_per_epoch}")
 
 if first_run:
-    lr_max, wd = 0.04, 5e-5
+    lr_max, wd = 0.06, 5e-5
 else:
     lr_max, wd = 0.002, 5e-5
 
@@ -258,13 +260,15 @@ def set_lr(step, total):
         g["lr"] = lr
     return lr
 
-def run_epoch(net, ep, total_steps, start_step):
+def run_epoch(net, ep, total_steps, start_step, dl=None):
+    dl = dl or train_dl
+    scale = steps_per_epoch / len(dl)   # lr schedule is counted in BATCH_MULTI steps
     net.train()
     t, seen, loss_sum, correct = time.time(), 0, 0.0, 0
-    for i, (datas, y) in enumerate(train_dl):
+    for i, (datas, y) in enumerate(dl):
         x = gpu_train_batch(datas)
         y = y.to(DEV, non_blocking=True)
-        lr = set_lr(start_step + i, total_steps)
+        lr = set_lr(int(start_step + i * scale), total_steps)
         with torch.autocast("cuda", dtype=torch.float16):
             out = net(x)
             loss = crit(out, y)
@@ -275,7 +279,7 @@ def run_epoch(net, ep, total_steps, start_step):
         seen += y.size(0); loss_sum += loss.item() * y.size(0)
         correct += (out.argmax(1) == y).sum().item()
         if i % 100 == 0:
-            print(f"  ep{ep} it{i}/{steps_per_epoch} loss={loss.item():.3f} lr={lr:.4f} "
+            print(f"  ep{ep} it{i}/{len(dl)} loss={loss.item():.3f} lr={lr:.4f} "
                   f"{seen/(time.time()-t):.0f} img/s", flush=True)
     torch.cuda.synchronize()
     return time.time() - t, loss_sum / seen, correct / seen
@@ -299,7 +303,7 @@ t_train = time.time()
 if first_run:
     # epoch 1 on ONE GPU (timing reference), then decide the number of epochs.
     total_guess = FIRST_EPOCHS_MAX * steps_per_epoch
-    sec1, l, a = run_epoch(model, 1, total_guess, 0)
+    sec1, l, a = run_epoch(model, 1, total_guess, 0, train_dl1)
     epoch_log.append({"epoch": 1, "gpus": 1, "sec": round(sec1, 1), "loss": round(l, 4), "train_acc": round(a, 4)})
     print(f"epoch 1 [1 GPU]: {sec1:.1f}s loss={l:.3f} acc={a:.3f}", flush=True)
     sec2, l, a = run_epoch(net_multi, 2, total_guess, steps_per_epoch)
