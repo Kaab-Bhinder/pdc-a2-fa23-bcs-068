@@ -1,0 +1,5 @@
+model/*
+work/
+__pycache__/
+*.pyc
+kaggle.json
