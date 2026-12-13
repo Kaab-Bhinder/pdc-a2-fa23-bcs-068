@@ -23,6 +23,8 @@ APP_URL="${APP_URL:-http://localhost:$APP_PORT}"
 BUILD_NUMBER="${BUILD_NUMBER:-0}"
 KERNEL_TIMEOUT_MIN="${KERNEL_TIMEOUT_MIN:-40}"
 BOOTSTRAP="${BOOTSTRAP:-0}"
+DEPLOY_ONLY="${DEPLOY_ONLY:-false}"   # true -> deploy model.pt/metrics.json already in the checkpoint dataset (no training)
+[[ "$DEPLOY_ONLY" == "1" ]] && DEPLOY_ONLY=true
 
 export KAGGLE_API_TOKEN
 WORK="$(pwd)/work"
@@ -42,8 +44,20 @@ wait_dataset_ready() {   # $1 = dataset ref
   fail "dataset $1 not ready after 10 minutes"
 }
 
+# ---------------------------------------------------------------- (0) deploy-only
+if [[ "$DEPLOY_ONLY" == "true" ]]; then
+  log "DEPLOY_ONLY mode: deploying the model already in $CKPT_DS (trained in a Kaggle notebook session)"
+  mkdir -p "$WORK/out"
+  kaggle datasets download "$CKPT_DS" -p "$WORK/out" --unzip -o
+  ls -lh "$WORK/out"
+  [[ -f "$WORK/out/model.pt" && -f "$WORK/out/metrics.json" ]] || fail "model.pt / metrics.json not found in $CKPT_DS"
+  BATCH_NAME="none"
+fi
+
 # ---------------------------------------------------------------- (1) new batch?
-if [[ "$BOOTSTRAP" == "1" ]]; then
+if [[ "$DEPLOY_ONLY" == "true" ]]; then
+  :
+elif [[ "$BOOTSTRAP" == "1" ]]; then
   log "BOOTSTRAP mode: first full training run"
   BATCH_NAME="none"
   KERNEL_TIMEOUT_MIN=120
@@ -68,6 +82,7 @@ else
 fi
 
 # ---------------------------------------------------------------- (2) start training on Kaggle
+if [[ "$DEPLOY_ONLY" != "true" ]]; then
 mkdir -p "$WORK/kernel"
 cp kaggle/train.py "$WORK/kernel/"
 sed "s/__KAGGLE_USER__/$KAGGLE_USER/g" kaggle/kernel-metadata.json > "$WORK/kernel/kernel-metadata.json"
@@ -113,6 +128,7 @@ assert m["finished_at"] > int(sys.argv[2]), "metrics.json is from an OLD kernel 
 assert m["trained_on_batch"] == sys.argv[3], f"kernel trained on {m['trained_on_batch']}, expected {sys.argv[3]}"
 print("new model:", json.dumps({k: m[k] for k in ("accuracy", "trained_on_batch", "gpus", "train_minutes", "run_minutes")}))
 PY
+fi   # end of training steps (2)-(4)
 
 # ---------------------------------------------------------------- gate
 NEW_ACC="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["accuracy"])' "$WORK/out/metrics.json")"
