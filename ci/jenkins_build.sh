@@ -76,10 +76,19 @@ log "Pushing kernel $KERNEL (GPU T4 x2)"
 kaggle kernels push -p "$WORK/kernel" --accelerator NvidiaTeslaT4
 
 # ---------------------------------------------------------------- (3) poll until finished
-DEADLINE=$(( PUSH_TS + KERNEL_TIMEOUT_MIN * 60 ))
+# 40-minute timeout on the run itself (counted from when Kaggle starts it), plus a hard
+# cap on queue + run so a long Kaggle GPU queue cannot hang the build forever.
+HARD_CAP_MIN="${HARD_CAP_MIN:-55}"; [[ "$BOOTSTRAP" == "1" ]] && HARD_CAP_MIN=180
+HARD_DEADLINE=$(( PUSH_TS + HARD_CAP_MIN * 60 ))
+RUN_DEADLINE=""
 sleep 30
 while true; do
   S="$(kaggle kernels status "$KERNEL" 2>&1 | tail -1 | tr '[:upper:]' '[:lower:]')"
+  NOW=$(date +%s)
+  if [[ -z "$RUN_DEADLINE" && "$S" == *running* ]]; then
+    RUN_DEADLINE=$(( NOW + KERNEL_TIMEOUT_MIN * 60 ))
+    log "kernel left the queue after $(( (NOW - PUSH_TS) / 60 )) min; run timeout = $KERNEL_TIMEOUT_MIN min"
+  fi
   log "kernel status: $S"
   if [[ "$S" == *complete* ]]; then
     break
@@ -88,7 +97,8 @@ while true; do
     tail -n 40 "$WORK"/out/*.log 2>/dev/null || true
     fail "Kaggle run failed: $S"
   fi
-  (( $(date +%s) > DEADLINE )) && fail "Kaggle run did not finish within $KERNEL_TIMEOUT_MIN minutes"
+  [[ -n "$RUN_DEADLINE" ]] && (( NOW > RUN_DEADLINE )) && fail "Kaggle run did not finish within $KERNEL_TIMEOUT_MIN minutes"
+  (( NOW > HARD_DEADLINE )) && fail "Kaggle queue + run exceeded $HARD_CAP_MIN minutes"
   sleep 30
 done
 
