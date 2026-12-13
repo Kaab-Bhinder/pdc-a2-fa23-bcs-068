@@ -21,7 +21,7 @@ CONTAINER="food101"
 APP_PORT="${APP_PORT:-8000}"
 APP_URL="${APP_URL:-http://localhost:$APP_PORT}"
 BUILD_NUMBER="${BUILD_NUMBER:-0}"
-KERNEL_TIMEOUT_MIN="${KERNEL_TIMEOUT_MIN:-40}"
+KERNEL_TIMEOUT_MIN="${KERNEL_TIMEOUT_MIN:-720}"   # instructor update: wait up to 12 h; fail only on a Kaggle error
 BOOTSTRAP="${BOOTSTRAP:-0}"
 DEPLOY_ONLY="${DEPLOY_ONLY:-false}"   # true -> deploy model.pt/metrics.json already in the checkpoint dataset (no training)
 [[ "$DEPLOY_ONLY" == "1" ]] && DEPLOY_ONLY=true
@@ -35,7 +35,7 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 wait_dataset_ready() {   # $1 = dataset ref
   local i s
   for i in $(seq 1 60); do
-    s="$(kaggle datasets status "$1" 2>&1 | tail -1 | tr '[:upper:]' '[:lower:]')"
+    s="$( (kaggle datasets status "$1" 2>&1 || true) | tail -1 | tr '[:upper:]' '[:lower:]')"
     log "dataset $1 status: $s"
     [[ "$s" == *ready* ]] && return 0
     [[ "$s" == *error* ]] && fail "dataset $1 failed to process"
@@ -60,7 +60,7 @@ if [[ "$DEPLOY_ONLY" == "true" ]]; then
 elif [[ "$BOOTSTRAP" == "1" ]]; then
   log "BOOTSTRAP mode: first full training run"
   BATCH_NAME="none"
-  KERNEL_TIMEOUT_MIN=120
+  KERNEL_TIMEOUT_MIN=720
 else
   BATCH_FILE="$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- data/ 2>/dev/null | grep -E '\.csv$' | tail -n 1 || true)"
   if [[ -z "$BATCH_FILE" ]]; then
@@ -91,23 +91,25 @@ log "Pushing kernel $KERNEL (GPU T4 x2)"
 kaggle kernels push -p "$WORK/kernel" --accelerator NvidiaTeslaT4
 
 # ---------------------------------------------------------------- (3) poll until finished
-# 40-minute timeout on the run itself (counted from when Kaggle starts it), plus a hard
-# cap on queue + run so a long Kaggle GPU queue cannot hang the build forever.
-HARD_CAP_MIN="${HARD_CAP_MIN:-55}"; [[ "$BOOTSTRAP" == "1" ]] && HARD_CAP_MIN=180
+# Kaggle may queue GPU runs for a long time: keep waiting while the kernel is queued or
+# running (up to 12 hours, instructor update) and fail only if Kaggle reports an error.
+HARD_CAP_MIN="${HARD_CAP_MIN:-720}"   # queue + run: up to 12 hours
 HARD_DEADLINE=$(( PUSH_TS + HARD_CAP_MIN * 60 ))
 RUN_DEADLINE=""
 sleep 30
 while true; do
-  S="$(kaggle kernels status "$KERNEL" 2>&1 | tail -1 | tr '[:upper:]' '[:lower:]')"
+  S="$( (kaggle kernels status "$KERNEL" 2>&1 || true) | tail -1 | tr '[:upper:]' '[:lower:]')"
   NOW=$(date +%s)
   if [[ -z "$RUN_DEADLINE" && "$S" == *running* ]]; then
     RUN_DEADLINE=$(( NOW + KERNEL_TIMEOUT_MIN * 60 ))
     log "kernel left the queue after $(( (NOW - PUSH_TS) / 60 )) min; run timeout = $KERNEL_TIMEOUT_MIN min"
   fi
   log "kernel status: $S"
-  if [[ "$S" == *complete* ]]; then
+  if [[ "$S" != *'has status'* ]]; then
+    log "  (status check did not answer - temporary API/network problem, still waiting)"
+  elif [[ "$S" == *complete* ]]; then
     break
-  elif [[ "$S" == *error* || "$S" == *cancel* ]]; then
+  elif [[ "$S" == *kernelworkerstatus.error* || "$S" == *cancel* ]]; then
     kaggle kernels output "$KERNEL" -p "$WORK/out" -o >/dev/null 2>&1 || true
     tail -n 40 "$WORK"/out/*.log 2>/dev/null || true
     fail "Kaggle run failed: $S"
